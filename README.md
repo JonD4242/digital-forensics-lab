@@ -1,8 +1,8 @@
-# Digital Forensics Lab — Memory Analysis (Phase 1)
+# Digital Forensics Lab
 
-Personal project, December 2026. A self-hosted digital forensics lab built to practice memory, disk, and timeline analysis against realistic Windows evidence. This document covers **Phase 1: memory forensics**, using a public CTF-style memory image (MemLabs Lab 1) to practice the exact workflow used in real DFIR/IR work — process and command-line triage, locating and carving out artifacts of interest from a raw image, recovering credential material from on-disk registry hives, and using that material to access evidence under password protection.
+Personal project, December 2026. A self-hosted digital forensics lab built to practice memory, disk, and timeline analysis against realistic evidence. **Phase 1** uses a public CTF-style Windows memory image to practice plugin-based memory analysis and credential recovery. **Phase 2** builds a self-contained simulated incident on a Linux disk image and recovers it cold with Sleuth Kit, including detecting anti-forensic timestamp tampering. Phase 3 (super-timeline analysis with Plaso, combining both evidence sources) is planned next.
 
-Phases 2 (disk forensics) and 3 (timeline analysis), using the same lab environment, are planned next and will be added to this repo.
+## Phase 1: Memory Forensics
 
 ## Why MemLabs
 
@@ -153,7 +153,197 @@ unrar x Important.rar
 | 11 | `evidence/11-unrar-archive-comment-password-prompt.png` | Decrypting the archive with the recovered hash |
 | 12 | `evidence/12-flag-extraction-success.png` | Successful extraction confirmation |
 
-## Notes and scope
+## Notes and scope (Phase 1)
 
 - This write-up intentionally omits the archive's decrypted contents — this is a public CTF, and publishing the answer would spoil it for others. The methodology and full evidence chain above are what a real forensic report would contain regardless.
-- Phase 1 (memory) is complete. Phases 2 (disk forensics, via Sleuth Kit) and 3 (timeline analysis, via Plaso) are planned next in this same lab environment.
+
+---
+
+## Phase 2: Disk Forensics
+
+Public disk images with trustworthy, documented answer keys are harder to come by than memory images, and the licensing on many is murky. So for this phase, the scenario was built from scratch: a small Linux disk image, populated with a realistic mix of normal user activity and a simulated attacker's actions (dropped tool, cleanup, anti-forensic timestamp tampering), then unmounted and analyzed cold with Sleuth Kit — the same way a real acquired disk image would be handled.
+
+### Environment
+
+| Component | Detail |
+|---|---|
+| Analysis VM | Same Ubuntu 26.04 LTS ARM64 VM used in Phase 1 |
+| Tooling | The Sleuth Kit (`fsstat`, `fls`, `ils`, `mactime`) |
+| Evidence image | `evidence.img` — 512 MB raw ext4 filesystem, built and populated in this lab |
+| Evidence MD5 | `1582a10b70ad922f522992e9b2e3d497` (recorded immediately after unmounting, before any analysis) |
+
+### Methodology
+
+#### 1. Building the scenario
+
+Created a 512 MB raw disk image, attached it as a loop device, and formatted it ext4. Populated it with two kinds of activity: normal, longstanding user files (`budget.txt`, `notes.txt`, dated October) and a simulated attacker sequence — a persistence script (`agent.sh`) dropped into a hidden cache directory, a fake beacon log (`app.log`) written to represent the script "running," then the script deleted to cover tracks, leaving behind one more file (`.helper`) with its timestamp deliberately backdated to January 2024 to look older than it actually is.
+
+![Evidence disk created and mounted](evidence/phase2-disk-forensics/01-evidence-disk-created-mounted.png)
+![Scenario populated — normal activity, dropped tool, and cleanup](evidence/phase2-disk-forensics/02-scenario-populated.png)
+
+#### 2. Taking the evidence offline
+
+Unmounted the filesystem and detached the loop device, then immediately hashed the raw image — the same evidence-integrity step as Phase 1, establishing a baseline before any analysis tool touches the file.
+
+![Unmounting and hashing the evidence image](evidence/phase2-disk-forensics/03-unmount-evidence-hash.png)
+
+#### 3. Filesystem and directory triage
+
+`fsstat` confirmed the filesystem structure (ext4, single volume, no partition table), and `fls -rp` produced a full recursive directory listing. Notably, the deleted `agent.sh` did **not** show up as a `*`-marked deleted entry the way a classic ext2/FAT tutorial would suggest — on this ext4 filesystem, `rm` removed the directory entry outright rather than leaving a recoverable stub behind.
+
+![fsstat and fls output](evidence/phase2-disk-forensics/04-fsstat-fls-listing.png)
+
+#### 4. Pivoting to inode-level recovery
+
+Since the directory entry was gone, tried recovering the file at the inode level with `ils -e` (list unallocated/freed inodes). This is where it got more interesting: the inodes in the range where `agent.sh` should have lived were either still allocated to live files or **fully zeroed** — this ext4 configuration clears inode metadata (including the classic `dtime` field) on deletion, rather than preserving a recoverable record the way older filesystem tutorials describe. A real, useful finding about how modern ext4 differs from textbook examples.
+
+![ils showing cleared inode metadata, not a recoverable dtime stub](evidence/phase2-disk-forensics/05-ils-inode-metadata-cleared.png)
+
+#### 5. Content carving — confirming the data is genuinely gone
+
+With inode metadata cleared, tried the next fallback: searching the raw image directly for unique strings from the deleted script's known content (`grep -a -b` across the whole 512 MB image). No matches, for multiple distinct strings. Combined with the timing (two more files were written to the same directory immediately after the script was deleted), this confirms the data blocks were already reused — a legitimate lesson about recovery windows: the opportunity to recover deleted content on a small, actively-written filesystem can close within moments.
+
+![Content search returning no matches — blocks already reused](evidence/phase2-disk-forensics/06-content-carving-overwritten.png)
+
+#### 6. The timeline reveals what the content couldn't: timestomping
+
+Built a MAC(B) timeline with `fls -rpm` (bodyfile) piped into `mactime`. This is where the case comes together. `.helper`'s **M**odified and **A**ccessed timestamps read `Jan 01 2024` — exactly what `touch -d` was told to set. But its **C**hanged (metadata-change) and **B**irth timestamps — fields `touch` cannot forge — read `Dec 10 2026 00:00:43`, matching the exact moment the rest of the incident happened (same timestamp as `budget.txt`/`notes.txt`'s ctime update, the `.sysupdate` directory's creation, and `app.log`'s full MACB). That split between a forged M/A pair and an honest C/B pair is the textbook signature of timestomping, and the timeline ties the whole incident to one real moment despite the attacker's attempt to make one file look two years older than it is.
+
+![mactime timeline exposing the M/A vs C/B timestamp split](evidence/phase2-disk-forensics/07-mactime-timestomp-detected.png)
+
+### Findings summary (Phase 2)
+
+| Step | Technique | Result |
+|---|---|---|
+| Evidence integrity | `md5sum` immediately after unmount | Established baseline hash before analysis |
+| Filesystem triage | `fsstat`, `fls -rp` | Confirmed structure; deleted file left no directory-entry trace |
+| Inode-level recovery attempt | `ils -e` | Found inode metadata cleared on delete (not a classic recoverable dtime stub) |
+| Content recovery attempt | `grep -a -b` across the raw image | Confirmed content blocks already overwritten by subsequent writes |
+| Timeline reconstruction | `fls -rpm` + `mactime` | **Detected timestomping** — M/A timestamps backdated to 2024, but C/B timestamps exposed the true Dec 2026 activity |
+
+### Reproduce (Phase 2)
+
+```bash
+# Build and populate the scenario disk (see methodology above for exact contents)
+dd if=/dev/zero of=evidence.img bs=1M count=512
+sudo losetup -fP evidence.img
+sudo mkfs.ext4 /dev/loopX
+sudo mount /dev/loopX /mnt/evidence
+# ... populate files, then:
+sudo umount /mnt/evidence
+sudo losetup -d /dev/loopX
+md5sum evidence.img
+
+# Analyze cold
+fsstat evidence.img
+fls -rp evidence.img
+ils -e evidence.img
+
+# Attempt content recovery
+grep -a -b -o "<unique string>" evidence.img
+
+# Build and inspect the MAC(B) timeline
+fls -rpm / evidence.img > bodyfile.txt
+mactime -b bodyfile.txt -d > timeline.csv
+```
+
+### Evidence (Phase 2)
+
+| # | File | Description |
+|---|---|---|
+| 1 | `evidence/phase2-disk-forensics/01-evidence-disk-created-mounted.png` | Evidence disk created, formatted, and mounted |
+| 2 | `evidence/phase2-disk-forensics/02-scenario-populated.png` | Simulated incident populated on the disk |
+| 3 | `evidence/phase2-disk-forensics/03-unmount-evidence-hash.png` | Evidence unmounted and hashed before analysis |
+| 4 | `evidence/phase2-disk-forensics/04-fsstat-fls-listing.png` | Filesystem structure and directory listing |
+| 5 | `evidence/phase2-disk-forensics/05-ils-inode-metadata-cleared.png` | Inode-level recovery attempt — metadata cleared on delete |
+| 6 | `evidence/phase2-disk-forensics/06-content-carving-overwritten.png` | Raw content search confirming blocks were overwritten |
+| 7 | `evidence/phase2-disk-forensics/07-mactime-timestomp-detected.png` | MAC(B) timeline exposing the timestomped file |
+
+---
+
+## Phase 3: Super-Timeline Analysis (Plaso)
+
+Phase 2 built a MAC(B) timeline by hand with Sleuth Kit's `fls`/`mactime`. Phase 3 repeats that analysis with Plaso — the industry-standard super-timeline tool used in real DFIR casework — against the same Phase 2 disk image, to see whether an independent, far more comprehensive tool corroborates the timestomping finding, and to practice the `log2timeline`/`psort` workflow end to end.
+
+### Environment
+
+| Component | Detail |
+|---|---|
+| Analysis VM | Same Ubuntu 26.04 LTS ARM64 VM used in Phases 1 and 2 |
+| Tooling | Plaso 20261027 (`log2timeline`, `psort`), installed via pip in an isolated venv |
+| Evidence image | Same `evidence.img` from Phase 2 (MD5 `1582a10b70ad922f522992e9b2e3d497`) |
+
+### Methodology
+
+#### 1. Installing Plaso
+
+Installed Plaso in its own virtual environment, same pattern as Impacket in Phase 1. It pulled in a large dependency tree (`pytsk3`, `dfwinreg`, `dfvfs`, and dozens of format-specific parser libraries), reflecting how many artifact types Plaso knows how to parse beyond plain filesystem timestamps.
+
+![Plaso installed successfully with its full dependency tree](evidence/phase3-timeline-plaso/01-plaso-installed.png)
+
+#### 2. Running log2timeline against the disk image
+
+Ran `log2timeline` directly against the raw `evidence.img`, which Plaso recognized as a storage media image and parsed with two worker processes in parallel, extracting 12 events across 13 sources in about 7 seconds.
+
+![log2timeline processing the evidence image](evidence/phase3-timeline-plaso/02-log2timeline-success.png)
+
+A minor tooling note: this version of Plaso installs its console scripts without the `.py` suffix (`log2timeline`, not `log2timeline.py`), and `psort` takes its storage file as a positional argument rather than a `--storage-file` flag — both differ from older documentation/tutorials online, so worth checking `--help` against the installed version rather than assuming flag names.
+
+#### 3. Converting to a readable timeline with psort
+
+Ran `psort` against the resulting `.plaso` storage file to produce a dynamic CSV timeline, normalized to UTC — 49 total rows, covering creation, content modification, metadata modification, and last-access events for every file and directory on the image.
+
+![psort output — full dynamic timeline](evidence/phase3-timeline-plaso/03-psort-full-timeline.png)
+
+#### 4. Independent corroboration of the timestomping finding
+
+Filtered the Plaso timeline down to just the `.helper` file's events, and the result matches Phase 2's `mactime` finding exactly — using a completely independent tool with its own filesystem parser:
+
+| Timestamp | Plaso's label | What it means |
+|---|---|---|
+| `2024-01-01T00:00:00` | Content Modification Time | Forged — set by the attacker's `touch -d` |
+| `2024-01-01T00:00:00` | Last Access Time | Forged — same backdating |
+| `2026-12-10T00:00:43.339636` | Creation Time | Honest — can't be set by `touch` |
+| `2026-12-10T00:00:43.350470` | Metadata Modification Time | Honest — can't be set by `touch` |
+
+Two unrelated tools, one built around inode-level bodyfiles and one around full artifact parsing, independently arriving at the same split is meaningfully stronger evidence than either tool's output alone — exactly the kind of cross-validation a real forensic report should show.
+
+![Plaso timeline confirming the same M/A vs C/B split mactime found](evidence/phase3-timeline-plaso/04-helper-timestomp-corroborated.png)
+
+### A note on combining evidence sources
+
+The original goal for this phase was to merge artifacts from Phase 1 (the Windows memory image) and Phase 2 (this disk image) into one master timeline — the real-world technique for cases where multiple evidence sources exist for the same incident. Since MemLabs Lab 1 and this self-built disk scenario are unrelated evidence sets (different machines, different fictional timelines — one in December 2019, one in December 2026), merging their timestamps into a single sorted CSV wouldn't represent anything real, so that step is intentionally left undone here rather than manufacturing a misleading combined view. The mechanics are straightforward when the sources do belong to the same case: normalize each source's events to a common schema (timestamp, source, description) and timezone, concatenate, and sort — the same thing `psort` and `mactime` already do internally for a single source.
+
+### Findings summary (Phase 3)
+
+| Step | Technique | Result |
+|---|---|---|
+| Tool installation | `pip install plaso` in an isolated venv | Installed full Plaso stack (`pytsk3`, `dfwinreg`, `dfvfs`, format parsers) |
+| Super-timeline generation | `log2timeline` against the raw disk image | 12 events extracted across 13 sources |
+| Timeline export | `psort -o dynamic` | 49-row human-readable CSV timeline, normalized to UTC |
+| Cross-validation | Comparing Plaso's output to Phase 2's `mactime` output | **Independently corroborated** the `.helper` timestomping finding |
+
+### Reproduce (Phase 3)
+
+```bash
+python3 -m venv ~/plaso-venv
+~/plaso-venv/bin/pip install plaso
+
+~/plaso-venv/bin/log2timeline --storage-file evidence.plaso evidence.img
+~/plaso-venv/bin/psort -o dynamic -w timeline_plaso.csv --output_time_zone UTC evidence.plaso
+
+grep "helper" timeline_plaso.csv
+```
+
+### Evidence (Phase 3)
+
+| # | File | Description |
+|---|---|---|
+| 1 | `evidence/phase3-timeline-plaso/01-plaso-installed.png` | Plaso and its dependency stack installed |
+| 2 | `evidence/phase3-timeline-plaso/02-log2timeline-success.png` | log2timeline processing the disk image |
+| 3 | `evidence/phase3-timeline-plaso/03-psort-full-timeline.png` | Full dynamic CSV timeline output |
+| 4 | `evidence/phase3-timeline-plaso/04-helper-timestomp-corroborated.png` | Plaso independently confirming the timestomped file |
+
+## Notes and scope (overall)
+
+- Phase 1 (memory), Phase 2 (disk), and Phase 3 (super-timeline) are complete. All three phases ran in the same self-hosted lab environment (UTM/Ubuntu ARM64 VM), using a mix of a public CTF image (Phase 1) and a self-built scenario (Phases 2-3) to practice both ends of DFIR practice: solving a known-answer challenge, and investigating a scenario with no answer key at all.
